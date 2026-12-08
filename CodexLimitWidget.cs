@@ -16,6 +16,11 @@ internal static class Program
     [STAThread]
     private static void Main(string[] args)
     {
+        if (Array.IndexOf(args, "--claude-statusline") >= 0)
+        {
+            try { ClaudeStatus.Capture(); } catch { Environment.ExitCode = 1; }
+            return;
+        }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         new WidgetApplication().Run(args);
@@ -36,6 +41,7 @@ internal sealed class WidgetApplication : WindowsFormsApplicationBase
 
     protected override void OnStartupNextInstance(StartupNextInstanceEventArgs args)
     {
+        MainForm.Show();
         MainForm.Activate();
         base.OnStartupNextInstance(args);
     }
@@ -61,9 +67,20 @@ internal sealed class LimitWidget : Form
     private readonly LimitColumn longWindow;
     private readonly Label status;
     private Color statusColor = Quiet;
-    private readonly Timer refreshTimer = new Timer { Interval = 120000 };
-    private DateTime? lastUpdate;
-    private bool refreshing;
+    private readonly Timer refreshTimer = new Timer { Interval = 2500 };
+    private readonly NotifyIcon tray;
+    private readonly Label title, caption;
+    private readonly Panel extra = new Panel();
+    private WidgetSettings settings;
+    private readonly Dictionary<Service, PollState> states = new Dictionary<Service, PollState>();
+    private sealed class PollState
+    {
+        public DateTime Next;
+        public bool Busy;
+        public Reading Data;
+        public string Error;
+        public int Failures;
+    }
     private string codexPath;
 
     public LimitWidget()
@@ -84,8 +101,8 @@ internal sealed class LimitWidget : Form
             Bounds = new Rectangle(16, 11, 26, 26), SizeMode = PictureBoxSizeMode.Zoom,
             Image = Icon.ToBitmap(), AccessibleRole = AccessibleRole.Graphic, AccessibleName = "Codex"
         };
-        var title = MakeLabel("Codex", 49, 10, 77, 27, 13f, Ink, FontStyle.Bold);
-        var caption = MakeLabel("Остаток лимитов", 127, 11, 138, 26, 9.25f, Quiet);
+        title = MakeLabel("Codex", 49, 10, 127, 27, 12f, Ink, FontStyle.Bold);
+        caption = MakeLabel("", 127, 11, 110, 26, 9.25f, Quiet);
         foreach (var control in new Control[] { brand, title, caption })
             control.MouseDown += DragWindow;
         MouseDown += DragWindow;
@@ -94,21 +111,45 @@ internal sealed class LimitWidget : Form
         pin = new HeaderButton(true, 273);
         pin.Click += delegate { TopMost = !TopMost; UpdatePin(); SavePosition(); };
         var close = new HeaderButton(false, 308);
-        close.AccessibleName = "Закрыть баннер";
-        hints.SetToolTip(close, "Закрыть");
-        close.Click += delegate { Close(); };
-        Controls.AddRange(new Control[] { pin, close });
+        close.AccessibleName = "Свернуть в трей";
+        hints.SetToolTip(close, close.AccessibleName);
+        close.Click += delegate { Hide(); };
+        var gear = new Button { Text = "⚙", AccessibleName = "Настройки подключений",
+            Bounds = new Rectangle(238,8,31,31), FlatStyle = FlatStyle.Flat,
+            Font = new Font("Segoe UI Symbol", 12f), ForeColor = Quiet, Cursor = Cursors.Hand };
+        gear.FlatAppearance.BorderSize = 0;
+        gear.FlatAppearance.MouseOverBackColor = Edge;
+        gear.Click += delegate { EditSettings(); };
+        hints.SetToolTip(gear, "Настройки");
+        Controls.AddRange(new Control[] { pin, close, gear });
 
         shortWindow = new LimitColumn(this, 16, "5 часов", Mint);
         longWindow = new LimitColumn(this, 193, "7 дней", Lilac);
         status = MakeLabel("Получаю данные Codex…", 29, 156, 310, 24, 8.5f, Quiet);
         Controls.Add(status);
+        extra.Bounds = new Rectangle(14, 50, 326, 99);
+        extra.AutoScroll = true;
+        extra.BackColor = Surface;
+        Controls.Add(extra);
 
-        refreshTimer.Tick += async delegate { await RefreshLimits(); };
-        Shown += async delegate { refreshTimer.Start(); await RefreshLimits(); };
-        FormClosing += delegate { refreshTimer.Dispose(); hints.Dispose(); SavePosition(); };
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Открыть виджет", null, delegate { Show(); Activate(); });
+        menu.Items.Add("Настройки…", null, delegate { Show(); Activate(); EditSettings(); });
+        menu.Items.Add("Выход", null, delegate { Close(); });
+        tray = new NotifyIcon { Icon = Icon, Text = "Лимиты AI", Visible = true, ContextMenuStrip = menu };
+        tray.DoubleClick += delegate { Show(); Activate(); };
+        try { settings = WidgetSettings.Load(); }
+        catch (Exception) { settings = new WidgetSettings(); }
+        refreshTimer.Tick += delegate { Poll(); };
+        Shown += delegate {
+            if (Array.IndexOf(Environment.GetCommandLineArgs(), "--tray") >= 0) Hide();
+            refreshTimer.Start();
+            Poll();
+        };
+        FormClosing += delegate { refreshTimer.Dispose(); tray.Dispose(); menu.Dispose(); hints.Dispose(); SavePosition(); };
         RestorePosition();
         UpdatePin();
+        ResetProviders();
     }
 
     protected override CreateParams CreateParams
@@ -134,7 +175,8 @@ internal sealed class LimitWidget : Form
         {
             g.DrawPath(pen, outline);
             g.DrawLine(pen, 16, 47, 338, 47);
-            g.DrawLine(pen, 177, 60, 177, 140);
+            if (settings == null || settings.Active == Service.Codex || settings.Active == Service.Claude)
+                g.DrawLine(pen, 177, 60, 177, 140);
             g.DrawLine(pen, 16, 152, 338, 152);
             g.FillEllipse(dot, 17, 165, 6, 6);
         }
@@ -282,42 +324,125 @@ internal sealed class LimitWidget : Form
     [DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
 
-    private async Task RefreshLimits()
+    private void EditSettings()
     {
-        if (refreshing)
-            return;
-        refreshing = true;
+        using (var dialog = new ConnectionDialog(settings))
+        {
+            if (dialog.ShowDialog(this) != DialogResult.OK) return;
+            settings = dialog.Result;
+        }
+        ResetProviders();
+        Poll();
+    }
+
+    private void ResetProviders()
+    {
+        foreach (Service provider in Enum.GetValues(typeof(Service))) states[provider] = new PollState();
+        title.Text = settings.Active.ToString();
+        int factor = ClientSize.Width;
+        int titleWidth = (settings.Active == Service.Antigravity ? 105 : settings.Active == Service.DeepSeek ? 94 : 74) * factor / 354;
+        title.Width = titleWidth;
+        caption.Left = title.Right;
+        caption.Width = Math.Max(1, 236 * factor / 354 - caption.Left);
+        caption.Text = settings.Active == Service.DeepSeek ? "Баланс API" :
+            settings.Active == Service.Antigravity ? "Квоты" : "Остаток лимитов";
+        RenderReading();
+    }
+
+    private void Poll()
+    {
+        foreach (Service service in Enum.GetValues(typeof(Service)))
+        {
+            var state = states[service];
+            if (!state.Busy && DateTime.UtcNow >= state.Next) RefreshProvider(service, state);
+        }
+    }
+
+    private async void RefreshProvider(Service service, PollState state)
+    {
+        state.Busy = true;
+        var config = settings;
+        var delay = TimeSpan.FromSeconds(service == Service.Claude ? 5 : 30);
         try
         {
-            var limits = await Task.Run(async delegate {
-                if (codexPath == null || !File.Exists(codexPath))
-                    codexPath = await CodexUsage.FindCodex();
-                return await CodexUsage.Read(codexPath);
+            var reading = await Task.Run(async delegate {
+                switch (service)
+                {
+                    case Service.DeepSeek: return await Providers.DeepSeek(config);
+                    case Service.Antigravity: return await Providers.Antigravity(config.AgyPath);
+                    case Service.Claude: return ClaudeStatus.Read();
+                    default:
+                        if (codexPath == null || !File.Exists(codexPath)) codexPath = await CodexUsage.FindCodex();
+                        var limits = await CodexUsage.Read(codexPath);
+                        if (limits.Primary == null && limits.Secondary == null)
+                            throw new ProviderException("Codex не передал лимиты");
+                        return new Reading { Limits = limits };
+                }
             });
-            if (IsDisposed)
-                return;
-            shortWindow.Show(limits.Primary);
-            longWindow.Show(limits.Secondary);
-            if (limits.Primary == null && limits.Secondary == null)
-            {
-                lastUpdate = null;
-                SetStatus("Лимиты Codex сейчас недоступны", Warning);
-                return;
-            }
-            lastUpdate = DateTime.Now;
-            SetStatus("Обновлено в " + lastUpdate.Value.ToString("HH:mm", Russian), Mint);
+            state.Data = reading;
+            state.Error = null;
+            state.Failures = 0;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            if (!IsDisposed)
-                SetStatus(lastUpdate.HasValue
-                    ? "Нет связи · данные на " + lastUpdate.Value.ToString("d MMM, HH:mm", Russian)
-                    : "Не удалось получить лимиты Codex", Warning);
+            var known = ex as ProviderException;
+            state.Error = known == null ? "Не удалось обновить " + service : known.Message;
+            if (service != Service.Claude)
+            {
+                state.Failures = Math.Min(state.Failures + 1, 4);
+                delay = TimeSpan.FromSeconds(30 * (1 << (state.Failures - 1)));
+                if (known != null && known.RetryAfter > delay) delay = known.RetryAfter;
+            }
+            else state.Data = null;
         }
         finally
         {
-            refreshing = false;
+            state.Busy = false;
+            state.Next = DateTime.UtcNow + delay;
+            if (!IsDisposed && state == states[service] && service == settings.Active) RenderReading();
         }
+    }
+
+    private void RenderReading()
+    {
+        var active = settings.Active;
+        var state = states[active];
+        var reading = state.Data;
+        bool windows = active == Service.Codex || active == Service.Claude;
+        shortWindow.SetVisible(windows);
+        longWindow.SetVisible(windows);
+        extra.Visible = !windows;
+        if (windows)
+        {
+            var limits = reading == null ? null : reading.Limits;
+            shortWindow.Show(limits == null ? null : limits.Primary);
+            longWindow.Show(limits == null ? null : limits.Secondary);
+        }
+        else
+        {
+            extra.SuspendLayout();
+            int scroll = -extra.AutoScrollPosition.Y;
+            extra.AutoScrollPosition = Point.Empty;
+            while (extra.Controls.Count > 0) extra.Controls[0].Dispose();
+            var rows = reading == null ? new List<string> { state.Error ?? "Получаю данные…" } : reading.Rows;
+            int y = 4;
+            foreach (var row in rows)
+            {
+                var label = MakeLabel(row, 1, y, extra.ClientSize.Width - 20, 30,
+                    active == Service.DeepSeek && reading != null ? 17f : 9.5f, Ink);
+                label.AutoSize = true;
+                label.MaximumSize = new Size(extra.Width - SystemInformation.VerticalScrollBarWidth - 4, 0);
+                extra.Controls.Add(label);
+                y += label.GetPreferredSize(label.MaximumSize).Height + 8;
+            }
+            extra.ResumeLayout(true);
+            extra.AutoScrollPosition = new Point(0, scroll);
+        }
+        var stamp = reading == null ? null : reading.Time.ToString(reading.Time.Date == DateTime.Today ? "HH:mm:ss" : "dd.MM HH:mm", Russian);
+        if (state.Error != null)
+            SetStatus(stamp == null ? (windows ? state.Error : "Ожидание подключения") : state.Error + " · данные на " + stamp, Warning);
+        else if (reading == null) SetStatus("Проверяю подключение…", Quiet);
+        else SetStatus(reading.Status ?? "Данные на " + stamp, reading.Status == null ? Mint : Warning);
     }
 
     private void SetStatus(string text, Color indicator)
@@ -354,6 +479,11 @@ internal sealed class LimitWidget : Form
             meter.Invalidate();
             reset.Text = window == null || !window.ResetsAt.HasValue ? "—" :
                 "Сброс " + window.ResetsAt.Value.ToString("d MMM, HH:mm", Russian);
+        }
+
+        public void SetVisible(bool visible)
+        {
+            title.Visible = percentage.Visible = meter.Visible = reset.Visible = visible;
         }
     }
 
