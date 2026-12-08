@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -42,20 +43,24 @@ internal sealed class WidgetApplication : WindowsFormsApplicationBase
 
 internal sealed class LimitWidget : Form
 {
-    private static readonly Color Surface = Color.FromArgb(24, 25, 33);
-    private static readonly Color Ink = Color.FromArgb(247, 246, 252);
-    private static readonly Color Quiet = Color.FromArgb(178, 178, 198);
-    private static readonly Color Edge = Color.FromArgb(59, 60, 74);
-    private static readonly Color Accent = Color.FromArgb(176, 160, 255);
+    private static readonly Color Surface = Color.FromArgb(22, 26, 31);
+    private static readonly Color Ink = Color.FromArgb(246, 247, 247);
+    private static readonly Color Quiet = Color.FromArgb(178, 187, 195);
+    private static readonly Color Edge = Color.FromArgb(55, 62, 69);
+    private static readonly Color Mint = Color.FromArgb(177, 241, 215);
+    private static readonly Color Lilac = Color.FromArgb(196, 186, 250);
+    private static readonly Color Warning = Color.FromArgb(239, 185, 119);
     private static readonly CultureInfo Russian = CultureInfo.GetCultureInfo("ru-RU");
     private static readonly string StateFile = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "CodexLimitWidget", "window.txt");
 
-    private readonly Button pin;
+    private readonly HeaderButton pin;
+    private readonly ToolTip hints = new ToolTip { ShowAlways = true };
     private readonly LimitColumn shortWindow;
     private readonly LimitColumn longWindow;
     private readonly Label status;
+    private Color statusColor = Quiet;
     private readonly Timer refreshTimer = new Timer { Interval = 120000 };
     private DateTime? lastUpdate;
     private bool refreshing;
@@ -67,7 +72,7 @@ internal sealed class LimitWidget : Form
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(354, 144);
+        ClientSize = new Size(354, 184);
         StartPosition = FormStartPosition.Manual;
         FormBorderStyle = FormBorderStyle.None;
         BackColor = Surface;
@@ -75,28 +80,33 @@ internal sealed class LimitWidget : Form
         Font = new Font("Segoe UI", 9f);
         DoubleBuffered = true;
 
-        var brand = MakeLabel(">_", 13, 9, 29, 29, 11f, Accent, FontStyle.Bold);
-        var title = MakeLabel("Лимиты Codex", 43, 9, 136, 29, 11f, Ink, FontStyle.Bold);
-        brand.MouseDown += DragWindow;
-        title.MouseDown += DragWindow;
+        var brand = new PictureBox {
+            Bounds = new Rectangle(16, 11, 26, 26), SizeMode = PictureBoxSizeMode.Zoom,
+            Image = Icon.ToBitmap(), AccessibleRole = AccessibleRole.Graphic, AccessibleName = "Codex"
+        };
+        var title = MakeLabel("Codex", 49, 10, 77, 27, 13f, Ink, FontStyle.Bold);
+        var caption = MakeLabel("Остаток лимитов", 127, 11, 138, 26, 9.25f, Quiet);
+        foreach (var control in new Control[] { brand, title, caption })
+            control.MouseDown += DragWindow;
         MouseDown += DragWindow;
-        Controls.AddRange(new Control[] { brand, title });
+        Controls.AddRange(new Control[] { brand, title, caption });
 
-        pin = MakeButton("Закрепить", 208, 9, 97);
+        pin = new HeaderButton(true, 273);
         pin.Click += delegate { TopMost = !TopMost; UpdatePin(); SavePosition(); };
-        var close = MakeButton("×", 313, 9, 28);
+        var close = new HeaderButton(false, 308);
         close.AccessibleName = "Закрыть баннер";
+        hints.SetToolTip(close, "Закрыть");
         close.Click += delegate { Close(); };
         Controls.AddRange(new Control[] { pin, close });
 
-        shortWindow = new LimitColumn(this, 14, "5 часов");
-        longWindow = new LimitColumn(this, 187, "7 дней");
-        status = MakeLabel("Получаю данные Codex…", 14, 112, 326, 25, 8.5f, Quiet);
+        shortWindow = new LimitColumn(this, 16, "5 часов", Mint);
+        longWindow = new LimitColumn(this, 193, "7 дней", Lilac);
+        status = MakeLabel("Получаю данные Codex…", 29, 156, 310, 24, 8.5f, Quiet);
         Controls.Add(status);
 
         refreshTimer.Tick += async delegate { await RefreshLimits(); };
         Shown += async delegate { refreshTimer.Start(); await RefreshLimits(); };
-        FormClosing += delegate { refreshTimer.Dispose(); SavePosition(); };
+        FormClosing += delegate { refreshTimer.Dispose(); hints.Dispose(); SavePosition(); };
         RestorePosition();
         UpdatePin();
     }
@@ -114,32 +124,98 @@ internal sealed class LimitWidget : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
+        var g = e.Graphics;
+        // Work in design units so the dividers align with scaled controls.
+        g.ScaleTransform(ClientSize.Width / 354f, ClientSize.Height / 184f);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
         using (var pen = new Pen(Edge))
+        using (var outline = RoundedBox(new RectangleF(.5f, .5f, 353, 183), 13))
+        using (var dot = new SolidBrush(statusColor))
         {
-            e.Graphics.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
-            e.Graphics.DrawLine(pen, status.Left, status.Top, status.Right, status.Top);
+            g.DrawPath(pen, outline);
+            g.DrawLine(pen, 16, 47, 338, 47);
+            g.DrawLine(pen, 177, 60, 177, 140);
+            g.DrawLine(pen, 16, 152, 338, 152);
+            g.FillEllipse(dot, 17, 165, 6, 6);
         }
+    }
+
+    protected override void OnSizeChanged(EventArgs args)
+    {
+        base.OnSizeChanged(args);
+        if (ClientSize.Width < 32 || ClientSize.Height < 32)
+            return;
+        using (var path = RoundedBox(ClientRectangle, 13 * ClientSize.Width / 354f))
+            Region = new Region(path);
+    }
+
+    private static GraphicsPath RoundedBox(RectangleF bounds, float radius)
+    {
+        float d = 2 * radius;
+        var path = new GraphicsPath();
+        path.AddArc(bounds.Left, bounds.Top, d, d, 180, 90);
+        path.AddArc(bounds.Right - d, bounds.Top, d, d, 270, 90);
+        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+        path.AddArc(bounds.Left, bounds.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     private void UpdatePin()
     {
-        pin.Text = TopMost ? "Открепить" : "Закрепить";
-        pin.AccessibleName = TopMost ? "Открепить от верхнего слоя" : "Закрепить поверх окон";
-        pin.ForeColor = TopMost ? Accent : Ink;
-        pin.FlatAppearance.BorderColor = TopMost ? Accent : Edge;
+        pin.Selected = TopMost;
+        pin.AccessibleName = TopMost ? "Открепить виджет" : "Закрепить поверх окон";
+        hints.SetToolTip(pin, pin.AccessibleName);
+        pin.Invalidate();
     }
 
-    private static Button MakeButton(string text, int x, int y, int width)
+    private sealed class HeaderButton : Button
     {
-        var button = new Button {
-            Text = text, Location = new Point(x, y), Size = new Size(width, 28),
-            FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(33, 34, 45), ForeColor = Ink,
-            UseVisualStyleBackColor = false, Cursor = Cursors.Hand,
-            Font = new Font("Segoe UI", text == "×" ? 11f : 8.5f)
-        };
-        button.FlatAppearance.BorderColor = Edge;
-        button.FlatAppearance.MouseOverBackColor = Color.FromArgb(46, 45, 62);
-        return button;
+        private readonly bool isPin;
+        public bool Selected;
+
+        public HeaderButton(bool isPin, int x)
+        {
+            this.isPin = isPin;
+            Bounds = new Rectangle(x, 8, 31, 31);
+            Cursor = Cursors.Hand;
+            FlatStyle = FlatStyle.Flat;
+            FlatAppearance.BorderSize = 0;
+            DoubleBuffered = true;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.Clear(Surface);
+            g.ScaleTransform(Width / 31f, Height / 31f);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            bool hovered = ClientRectangle.Contains(PointToClient(MousePosition));
+            var background = Selected ? Color.FromArgb(42, 66, 58) : hovered ? Edge : Surface;
+            using (var path = RoundedBox(new RectangleF(1, 1, 29, 29), 8))
+            using (var brush = new SolidBrush(background))
+            using (var pen = new Pen(Selected ? Mint : Quiet, 1.6f))
+            {
+                g.FillPath(brush, path);
+                if (Focused && ShowFocusCues)
+                    g.DrawPath(pen, path);
+                pen.LineJoin = LineJoin.Round;
+                pen.StartCap = pen.EndCap = LineCap.Round;
+                if (isPin)
+                {
+                    g.TranslateTransform(15.5f, 15.5f);
+                    g.RotateTransform(35);
+                    g.DrawPolygon(pen, new Point[] { new Point(-4,-6), new Point(4,-6),
+                        new Point(3,0), new Point(5,3), new Point(-5,3), new Point(-3,0) });
+                    g.DrawLine(pen, 0, 3, 0, 8);
+                }
+                else
+                {
+                    g.DrawLine(pen, 11, 11, 20, 20);
+                    g.DrawLine(pen, 20, 11, 11, 20);
+                }
+            }
+        }
     }
 
     private static Label MakeLabel(string text, int x, int y, int width, int height,
@@ -169,7 +245,9 @@ internal sealed class LimitWidget : Form
                 var visible = Rectangle.Intersect(position, screen.WorkingArea);
                 if (visible.Width < 120 || visible.Height < 60)
                     continue;
-                Location = position.Location;
+                var area = screen.WorkingArea;
+                Location = new Point(Math.Max(area.Left, Math.Min(x, area.Right - Width)),
+                    Math.Max(area.Top, Math.Min(y, area.Bottom - Height)));
                 break;
             }
         }
@@ -223,18 +301,18 @@ internal sealed class LimitWidget : Form
             if (limits.Primary == null && limits.Secondary == null)
             {
                 lastUpdate = null;
-                status.Text = "Лимиты Codex сейчас недоступны";
+                SetStatus("Лимиты Codex сейчас недоступны", Warning);
                 return;
             }
             lastUpdate = DateTime.Now;
-            status.Text = "Остаток лимита · обновлено в " + lastUpdate.Value.ToString("HH:mm", Russian);
+            SetStatus("Обновлено в " + lastUpdate.Value.ToString("HH:mm", Russian), Mint);
         }
         catch (Exception)
         {
             if (!IsDisposed)
-                status.Text = lastUpdate.HasValue
+                SetStatus(lastUpdate.HasValue
                     ? "Нет связи · данные на " + lastUpdate.Value.ToString("d MMM, HH:mm", Russian)
-                    : "Не удалось получить лимиты Codex";
+                    : "Не удалось получить лимиты Codex", Warning);
         }
         finally
         {
@@ -242,26 +320,29 @@ internal sealed class LimitWidget : Form
         }
     }
 
+    private void SetStatus(string text, Color indicator)
+    {
+        status.Text = text;
+        statusColor = indicator;
+        Invalidate();
+    }
+
     private sealed class LimitColumn
     {
         private readonly Label title;
         private readonly Label percentage;
         private readonly Label reset;
-        private readonly Panel track;
-        private readonly Panel fill;
+        private readonly LimitMeter meter;
         private readonly string defaultTitle;
 
-        public LimitColumn(Control parent, int left, string defaultTitle)
+        public LimitColumn(Control parent, int left, string defaultTitle, Color accent)
         {
             this.defaultTitle = defaultTitle;
-            title = MakeLabel(defaultTitle, left, 45, 97, 23, 9f, Ink);
-            percentage = MakeLabel("—", left + 97, 45, 56, 23, 11f, Ink, FontStyle.Bold);
-            percentage.TextAlign = ContentAlignment.MiddleRight;
-            track = new Panel { Location = new Point(left + 2, 72), Size = new Size(150, 5), BackColor = Edge };
-            fill = new Panel { Dock = DockStyle.Left, Width = 0, BackColor = Accent };
-            track.Controls.Add(fill);
-            reset = MakeLabel("—", left, 83, 155, 22, 8.5f, Quiet);
-            parent.Controls.AddRange(new Control[] { title, percentage, track, reset });
+            title = MakeLabel(defaultTitle, left, 54, 145, 21, 9.5f, Quiet);
+            percentage = MakeLabel("—", left - 1, 72, 148, 41, 22f, Ink, FontStyle.Bold);
+            meter = new LimitMeter(accent) { Bounds = new Rectangle(left + 2, 116, 143, 6) };
+            reset = MakeLabel("—", left, 125, 146, 22, 8.5f, Quiet);
+            parent.Controls.AddRange(new Control[] { title, percentage, meter, reset });
         }
 
         public void Show(UsageWindow window)
@@ -269,9 +350,50 @@ internal sealed class LimitWidget : Form
             title.Text = window == null ? defaultTitle : window.Duration;
             percentage.Text = window == null ? "—" : window.Remaining.ToString(Russian) + "%";
             percentage.AccessibleName = title.Text + ": остаток " + percentage.Text;
-            fill.Width = window == null ? 0 : (int)Math.Round(track.Width * window.Remaining / 100.0);
+            meter.Remaining = window == null ? 0 : window.Remaining;
+            meter.Invalidate();
             reset.Text = window == null || !window.ResetsAt.HasValue ? "—" :
                 "Сброс " + window.ResetsAt.Value.ToString("d MMM, HH:mm", Russian);
+        }
+    }
+
+    private sealed class LimitMeter : Control
+    {
+        private readonly Color accent;
+        public int Remaining;
+
+        public LimitMeter(Color accent)
+        {
+            this.accent = accent;
+            DoubleBuffered = true;
+            AccessibleRole = AccessibleRole.Graphic;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            const int count = 20;
+            float gap = Width / 71.5f;
+            float segment = (Width + gap) / count;
+            using (var active = new SolidBrush(accent))
+            using (var idle = new SolidBrush(Edge))
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var bounds = new RectangleF(i * segment, 0, segment - gap, Height);
+                    using (var path = RoundedBox(bounds, Math.Min(Height, bounds.Width) / 3f))
+                    {
+                        g.FillPath(idle, path);
+                        float fraction = Math.Min(1f, Remaining * count / 100f - i);
+                        if (fraction <= 0) continue;
+                        var state = g.Save();
+                        g.SetClip(new RectangleF(bounds.X, 0, bounds.Width * fraction, Height));
+                        g.FillPath(active, path);
+                        g.Restore(state);
+                    }
+                }
+            }
         }
     }
 }
@@ -291,7 +413,7 @@ internal sealed class Limits
 
 internal static class CodexUsage
 {
-    private const string Initialize = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"codex_desktop_limit\",\"title\":\"Codex Desktop Limit\",\"version\":\"1.0.0\"}}}";
+    private const string Initialize = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"codex_desktop_limit\",\"title\":\"Codex Desktop Limit\",\"version\":\"1.1.0\"}}}";
     private const string Initialized = "{\"method\":\"initialized\"}";
     private const string ReadLimits = "{\"id\":2,\"method\":\"account/rateLimits/read\"}";
     private static readonly DateTime Epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
